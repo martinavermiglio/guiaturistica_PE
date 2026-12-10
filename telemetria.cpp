@@ -219,27 +219,17 @@ static bool enviarObservacionSentilo(const char* sensorId, const String& valor) 
 
     HTTPClient http;
     String url = String("http://") + SENTILO_HOST + ":" + SENTILO_PORT +
-                  "/data/" + SENTILO_PROVIDER_ID + "/" + sensorId;
+                  "/data/" + SENTILO_PROVIDER_ID + "/" + sensorId + "/" + valor;
 
     http.begin(url);
-    http.addHeader("Content-Type", "application/json");
     http.addHeader("IDENTITY_KEY", SENTILO_API_TOKEN);
 
-    StaticJsonDocument<256> doc;
-    JsonArray sensores = doc.createNestedArray("sensors");
-    JsonObject sensor = sensores.createNestedObject();
-    sensor["sensor"] = sensorId;
-    JsonArray observaciones = sensor.createNestedArray("observations");
-    JsonObject obs = observaciones.createNestedObject();
-    obs["value"] = valor;
-
-    String cuerpo;
-    serializeJson(doc, cuerpo);
-
-    int codigoRespuesta = http.POST(cuerpo);
+    int codigoRespuesta = http.PUT("");
     bool ok = (codigoRespuesta == 200 || codigoRespuesta == 201);
 
-    if (!ok) {
+    if (ok) {
+        Serial.printf("[SENTILO] OK %s -> %s\n", sensorId, valor.c_str());
+    } else {
         Serial.printf("[SENTILO] Error al enviar %s: HTTP %d\n", sensorId, codigoRespuesta);
     }
 
