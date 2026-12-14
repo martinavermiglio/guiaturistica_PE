@@ -25,15 +25,16 @@
 #define SNIFFER_MAX_DISPOSITIVOS  128     // Tamaño de la tabla de hashes de MAC vistos
 
 // ==================== Cliente REST Sentilo ====================
-#define SENTILO_HOST            "sentilo.example.org"
-#define SENTILO_PORT            80
-#define SENTILO_API_TOKEN       "TU_IDENTITY_KEY_AQUI"
-#define SENTILO_PROVIDER_ID     "audioguia_gotic_01"
+#define SENTILO_HOST            "147.83.83.21"
+#define SENTILO_PORT            8081
+#define SENTILO_API_TOKEN       "2f75088f99cafb51b99668657d0d2aed1862770a398050d928c839f8967c0b1a"
+#define SENTILO_PROVIDER_ID     "grup_4-103@audioguia"
 #define SENTILO_SENSOR_GPS        "gps"
-#define SENTILO_SENSOR_RUIDO      "ruido_db"
+#define SENTILO_SENSOR_RUIDO      "micro"
 #define SENTILO_SENSOR_MOVIMIENTO "movimiento"
 #define SENTILO_SENSOR_AFLUENCIA  "afluencia"
-#define SENTILO_INTERVALO_ENVIO_MS 30000 // Cada cuánto se reporta a Sentilo
+#define SENTILO_INTERVALO_ENVIO_MS 30000 // Env□o cada 30 segundos
+
 
 // ==================== Zonas turísticas (Geofencing) ====================
 struct ZonaTuristica {
