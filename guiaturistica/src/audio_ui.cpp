@@ -20,9 +20,24 @@ static unsigned long ultimoCambioMenu = 0;
 static HTTPClient httpAudio;
 static WiFiClient* streamAudio = nullptr;
 static bool reproduciendoStream = false;
+static int ultimoEstadoWiFi = 0;
+
+static const char* describirErrorWiFi(int codigo) {
+    switch (codigo) {
+        case WL_NO_SSID_AVAIL:   return "Red no encontrada\n(Es 5GHz o lejos?)";
+        case WL_CONNECT_FAILED:  return "Fallo de conexion\n(Clave o WPA3)";
+        case WL_DISCONNECTED:    return "Rechazado/Desconect.\n(Clave o modo WiFi6)";
+        case WL_IDLE_STATUS:     return "Sin respuesta WiFi\n(Timeout agotado)";
+        case WL_NO_SHIELD:       return "Hardware WiFi no\ninicializado";
+        default:                 return "Error desconocido\nde conexion";
+    }
+}
 
 void initWiFi(const char* ssid, const char* password) {
+    WiFi.disconnect(true);
+    delay(100);
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
     WiFi.begin(ssid, password);
 
     display.clearDisplay();
@@ -34,11 +49,43 @@ void initWiFi(const char* ssid, const char* password) {
     display.display();
 
     unsigned long inicio = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - inicio < 10000) {
-        delay(250);
+    int puntos = 0;
+    while (WiFi.status() != WL_CONNECTED && millis() - inicio < 15000) {
+        Serial.print(".");
+        display.print(".");
+        puntos++;
+        if (puntos % 20 == 0) display.println();
+        display.display();
+        delay(500);
     }
+    Serial.println();
 
-    wifi_conectado = (WiFi.status() == WL_CONNECTED);
+    ultimoEstadoWiFi = WiFi.status();
+    wifi_conectado = (ultimoEstadoWiFi == WL_CONNECTED);
+
+    display.clearDisplay();
+    display.setCursor(0, 0);
+    display.setTextSize(1);
+
+    if (wifi_conectado) {
+        Serial.print("[WIFI] Conectado! IP: ");
+        Serial.println(WiFi.localIP());
+
+        display.println("WiFi CONECTADO!");
+        display.println("---------------------");
+        display.print("IP: ");
+        display.println(WiFi.localIP());
+        display.display();
+        delay(2000);
+    } else {
+        Serial.printf("[WIFI] Fallo al conectar. Codigo estado: %d\n", ultimoEstadoWiFi);
+
+        display.printf("ERROR WIFI (Cod: %d)\n", ultimoEstadoWiFi);
+        display.println("---------------------");
+        display.println(describirErrorWiFi(ultimoEstadoWiFi));
+        display.display();
+        delay(4000); // Pausa de 4 segundos para que puedas leer el error en pantalla
+    }
 }
 
 void initDisplay() {
@@ -76,7 +123,6 @@ void initAudio() {
     i2s_zero_dma_buffer(I2S_OUT_PORT);
 }
 
-// Emite un breve tono de aviso por el altavoz MAX98357A al entrar en una zona
 static void reproducirTonoAviso(float freqHz, int duracionMs) {
     const int sampleRate = 16000;
     int totalMuestras = (sampleRate * duracionMs) / 1000;
@@ -100,10 +146,8 @@ static void iniciarStreamWAV(const char* url) {
         reproduciendoStream = false;
     }
 
-    // Tono inmediato de confirmación al detectar zona turística
     reproducirTonoAviso(880.0f, 200);
 
-    // Si la URL sigue con el placeholder, no intenta conectar por HTTP
     if (strstr(url, "TU_SERVIDOR") != nullptr) {
         Serial.println(F("[AUDIO] Zona detectada (URL placeholder, solo tono de aviso)."));
         return;
@@ -113,7 +157,6 @@ static void iniciarStreamWAV(const char* url) {
     int code = httpAudio.GET();
     if (code == HTTP_CODE_OK) {
         streamAudio = httpAudio.getStreamPtr();
-        // Saltar cabecera estándar WAV de 44 bytes
         uint8_t header[44];
         streamAudio->readBytes(header, 44);
         reproduciendoStream = true;
@@ -147,8 +190,11 @@ void actualizarPantalla() {
     display.setTextColor(SSD1306_WHITE);
     display.setCursor(0, 0);
 
-    display.print("BARRI GOTIC ");
-    display.println(wifi_conectado ? "[WiFi]" : "[OFF]");
+    if (wifi_conectado) {
+        display.println("BARRI GOTIC [WiFi]");
+    } else {
+        display.printf("BARRI GOTIC [OFF:%d]\n", ultimoEstadoWiFi);
+    }
     display.println("---------------------");
 
     char zonaLocal[32];
@@ -167,7 +213,11 @@ void actualizarPantalla() {
     if (pantallaActual == 0) {
         display.printf("Zona: %s\n", zonaLocal);
         display.printf("Audio: %s\n", reproduciendoStream ? "REPRODUCIENDO" : "EN ESPERA");
-        display.printf("GPS: %.4f, %.4f\n", latitud_actual, longitud_actual);
+        if (gps_fix_valido) {
+            display.printf("GPS: %.4f,%.4f\n", latitud_actual, longitud_actual);
+        } else {
+            display.println("GPS: Buscando sat...");
+        }
     } else {
         display.printf("Ruido: %.1f dB\n", nivel_ruido_db);
         display.printf("Radar: %s\n", movimiento_detectado ? "MOVIMIENTO" : "DESPEJADO");
@@ -178,7 +228,6 @@ void actualizarPantalla() {
 }
 
 void TaskAudioDisplay(void *pvParameters) {
-    // Tono corto al arrancar para verificar que el MAX98357A y el altavoz funcionan
     reproducirTonoAviso(523.25f, 150);
 
     for (;;) {

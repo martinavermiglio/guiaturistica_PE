@@ -3,15 +3,14 @@
 #include "audio_ui.h"
 #include "telemetria.h" 
 
-// Credenciales Wi-Fi
 const char* WIFI_SSID = "martinavm";
 const char* WIFI_PASS = "mvmmvmmvm";
 
-// Definición real de las variables compartidas (declaradas como extern en shared_data.h)
 SemaphoreHandle_t dataMutex = NULL;
 
 volatile float latitud_actual = 41.3825;
 volatile float longitud_actual = 2.1769;
+volatile bool gps_fix_valido = false;
 volatile float nivel_ruido_db = 0.0;
 volatile bool movimiento_detectado = false;
 volatile int dispositivos_cercanos = 0;
@@ -28,16 +27,14 @@ TaskHandle_t TaskSensorsHandle = NULL;
 
 void setup() {
     Serial.begin(115200);
+    delay(500);
 
-    // Crear el Mutex antes de lanzar las tareas
     dataMutex = xSemaphoreCreateMutex();
 
-    // Inicialización Persona 1 (Núcleo 1)
     initDisplay();
     initWiFi(WIFI_SSID, WIFI_PASS);
     initAudio();
 
-    // Lanzar tarea de Persona 1 en Núcleo 1 (Pila amplia de 8192 bytes para decodificador MP3)
     xTaskCreatePinnedToCore(
         TaskAudioDisplay,
         "TaskAudioDisplay",
@@ -48,7 +45,6 @@ void setup() {
         1
     );
 
-    // Lanzar tarea de Persona 2 en Núcleo 0 (initGPS, initMicrofono, etc. se ejecutan dentro)
     xTaskCreatePinnedToCore(
         TaskSensors,
         "TaskSensors",
