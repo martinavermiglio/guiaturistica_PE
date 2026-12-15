@@ -1,4 +1,6 @@
 Todo lo de esta carpeta está updated
 
-A la hora de probar todo, debes crear una carpeta data dentro del proyecto, dnd deben guardarse los audio
+A la hora de probar todo, debéis crear una carpeta data dentro del proyecto, dnd deben guardarse los audios
 para hacer el upload de estos
+
+O simplemente descargar la carpeta data q hay aquí y la ponéis dentro :3
