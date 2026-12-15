@@ -1,30 +1,37 @@
-// Librerías necesarias (instalar vía Library Manager / lib_deps de PlatformIO):
-//   - TinyGPSPlus      (mikalhart/TinyGPSPlus)
-//   - ArduinoJson       (bblanchon/ArduinoJson, v6)
-//   - Core ESP32 Arduino (WiFi, HTTPClient, esp_wifi, driver/i2s ya incluidos en el framework)
-
 #include "telemetria.h"
 #include "shared_data.h"
-#include <TinyGPS++.h>
-#include <HardwareSerial.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
+#include <esp_timer.h>
 #include <HTTPClient.h>
-#include <ArduinoJson.h>
 #include <math.h>
+#include <string.h>
+#include <stdlib.h>
 
 // ---------------------------------------------------------------------------
-// Objetos y estado interno
+// Configuración y estado interno del GPS (adaptado de gps_scan.c)
 // ---------------------------------------------------------------------------
-static TinyGPSPlus gps;
-static HardwareSerial SerialGPS(2); // UART2
+#define GPS_RX_BUF_SIZE   1024
+#define NMEA_MAX_LEN      128
+#define NMEA_MAX_FIELDS   16
+
+static char nmeaLine[NMEA_MAX_LEN];
+static size_t nmeaLen = 0;
+static bool gpsHadFix = false;
+
+static uint32_t s_rx_bytes   = 0;
+static uint32_t s_nmea_lines = 0;
+static uint32_t s_rmc_lines  = 0;
+static uint32_t s_rmc_valid  = 0;
+static int64_t  lastDiagMs   = 0;
 
 static const ZonaTuristica ZONAS[] = {
-    {"Plaza Sant Jaume",      41.38295, 2.17743, 40.0, "http://TU_SERVIDOR/audios/sant_jaume.mp3"},
-    {"Catedral de Barcelona", 41.38397, 2.17587, 50.0, "http://TU_SERVIDOR/audios/catedral.mp3"},
-    {"Placa Reial",           41.37975, 2.17529, 35.0, "http://TU_SERVIDOR/audios/placa_reial.mp3"},
-    {"Call Jueu",             41.38271, 2.17618, 30.0, "http://TU_SERVIDOR/audios/call.mp3"},
+    {"Plaza Sant Jaume",      41.38295, 2.17743, 40.0, "/last_xmas.mp3"},
+    {"Catedral de Barcelona", 41.38397, 2.17587, 50.0, "/fih_radiohead.mp3"},
+    {"Placa Reial",           41.37975, 2.17529, 35.0, "/fih_radiohead.mp3"},
+    {"Call Jueu",             41.38271, 2.17618, 30.0, "/last_xmas.mp3"},
 };
+
 static const uint8_t NUM_ZONAS = sizeof(ZONAS) / sizeof(ZONAS[0]);
 static int8_t zonaAnteriorIdx = -1;
 
@@ -40,10 +47,10 @@ static RegistroMAC tablaMACs[SNIFFER_MAX_DISPOSITIVOS];
 static unsigned long ultimoEnvioSentilo = 0;
 
 // ---------------------------------------------------------------------------
-// GPS + Geofencing
+// GPS + Parser NMEA + Geofencing
 // ---------------------------------------------------------------------------
 static double distanciaHaversineMetros(double lat1, double lon1, double lat2, double lon2) {
-    const double R = 6371000.0; // Radio terrestre en metros
+    const double R = 6371000.0;
     double dLat = radians(lat2 - lat1);
     double dLon = radians(lon2 - lon1);
     double a = sin(dLat / 2) * sin(dLat / 2) +
@@ -53,23 +60,29 @@ static double distanciaHaversineMetros(double lat1, double lon1, double lat2, do
     return R * c;
 }
 
-static void procesarGPS() {
-    while (SerialGPS.available() > 0) {
-        gps.encode(SerialGPS.read());
+static double nmeaToDegrees(const char *field, char hemisphere) {
+    double raw = strtod(field, NULL);
+    int deg = (int)(raw / 100.0);
+    double d = deg + (raw - deg * 100.0) / 60.0;
+    if (hemisphere == 'S' || hemisphere == 'W') {
+        d = -d;
     }
+    return d;
+}
 
-    if (!gps.location.isValid() || !gps.location.isUpdated()) {
-        return;
+static bool nmeaChecksumOk(const char *line) {
+    const char *star = strchr(line, '*');
+    if (star == NULL || strlen(star) < 3) {
+        return false;
     }
+    uint8_t cs = 0;
+    for (const char *p = line + 1; p < star; p++) {
+        cs ^= (uint8_t)*p;
+    }
+    return cs == (uint8_t)strtol(star + 1, NULL, 16);
+}
 
-    double lat = gps.location.lat();
-    double lon = gps.location.lng();
-
-    // Publicar coordenadas para que Persona 1 las muestre en el OLED
-    latitud_actual = lat;
-    longitud_actual = lon;
-
-    // Comprobar si estamos dentro de alguna zona turística registrada
+static void evaluarGeofencing(double lat, double lon) {
     for (uint8_t i = 0; i < NUM_ZONAS; i++) {
         double dist = distanciaHaversineMetros(lat, lon, ZONAS[i].lat, ZONAS[i].lon);
         if (dist <= ZONAS[i].radioMetros) {
@@ -83,12 +96,112 @@ static void procesarGPS() {
                     xSemaphoreGive(dataMutex);
                 }
                 zonaAnteriorIdx = i;
-                Serial.printf("[GEOFENCING] Entrada en zona: %s\n", ZONAS[i].nombre);
+                Serial.printf("[GEOFENCING] Entrada en zona: %s (dist: %.1f m)\n", ZONAS[i].nombre, dist);
             }
-            return; // Zona activa encontrada, no comprobar el resto
+            return;
         }
     }
-    // Si no estamos dentro de ninguna zona registrada, se mantiene la última pista activa
+}
+
+static void procesarLineaNMEA(char *line) {
+    if (line[0] != '$' || strlen(line) < 7) {
+        return;
+    }
+
+    s_nmea_lines++;
+    if (s_nmea_lines <= 5) {
+        Serial.printf("[GPS] NMEA[%lu]: %s\n", (unsigned long)s_nmea_lines, line);
+    }
+
+    if (!nmeaChecksumOk(line)) {
+        if (s_nmea_lines <= 5) {
+            Serial.println("[GPS] Checksum INVALIDO en trama anterior");
+        }
+        return;
+    }
+
+    // Acepta tanto $GPRMC como $GNRMC
+    if (strncmp(line + 3, "RMC", 3) != 0) {
+        return;
+    }
+
+    s_rmc_lines++;
+    if (s_rmc_lines <= 3) {
+        Serial.printf("[GPS] RMC #%lu: %s\n", (unsigned long)s_rmc_lines, line);
+    }
+
+    char *star = strchr(line, '*');
+    if (star) *star = '\0';
+
+    char *fields[NMEA_MAX_FIELDS];
+    int n = 0;
+    char *p = line + 1;
+    fields[n++] = p;
+    while (*p && n < NMEA_MAX_FIELDS) {
+        if (*p == ',') {
+            *p = '\0';
+            fields[n++] = p + 1;
+        }
+        p++;
+    }
+    if (n < 8) {
+        return;
+    }
+
+    if (fields[2][0] == 'A' && fields[3][0] != '\0' && fields[5][0] != '\0') {
+        double lat = nmeaToDegrees(fields[3], fields[4][0]);
+        double lon = nmeaToDegrees(fields[5], fields[6][0]);
+
+        latitud_actual = (float)lat;
+        longitud_actual = (float)lon;
+        gps_fix_valido = true;
+        s_rmc_valid++;
+
+        if (!gpsHadFix) {
+            gpsHadFix = true;
+            Serial.printf("[GPS] Primer FIX obtenido: %.5f, %.5f\n", lat, lon);
+        }
+
+        evaluarGeofencing(lat, lon);
+    } else {
+        gps_fix_valido = false;
+    }
+}
+
+static void procesarGPS() {
+    uint8_t buf[128];
+    int n = uart_read_bytes(GPS_UART_NUM, buf, sizeof(buf), pdMS_TO_TICKS(20));
+
+    if (n > 0) {
+        s_rx_bytes += n;
+        for (int i = 0; i < n; i++) {
+            char c = (char)buf[i];
+            if (c == '$') {
+                nmeaLen = 0;
+                nmeaLine[nmeaLen++] = c;
+            } else if (c == '\n' || c == '\r') {
+                if (nmeaLen > 0) {
+                    nmeaLine[nmeaLen] = '\0';
+                    procesarLineaNMEA(nmeaLine);
+                    nmeaLen = 0;
+                }
+            } else if (nmeaLen > 0 && nmeaLen < NMEA_MAX_LEN - 1) {
+                nmeaLine[nmeaLen++] = c;
+            } else {
+                nmeaLen = 0;
+            }
+        }
+    }
+
+    int64_t now = esp_timer_get_time() / 1000;
+    if (now - lastDiagMs >= 5000) {
+        lastDiagMs = now;
+        Serial.printf("[GPS DIAG] rx_bytes=%lu nmea=%lu rmc=%lu valid=%lu\n",
+                      (unsigned long)s_rx_bytes,
+                      (unsigned long)s_nmea_lines,
+                      (unsigned long)s_rmc_lines,
+                      (unsigned long)s_rmc_valid);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -106,14 +219,12 @@ static void procesarMicrofono() {
     static double valores[256];
 
     for (int i = 0; i < muestras; i++) {
-        // El INMP441 entrega 24 bits útiles alineados a la izquierda en la palabra de 32 bits
         int32_t muestra24 = bufferI2S[i] >> 8;
         valores[i] = (double)muestra24;
         media += valores[i];
     }
     media /= muestras;
 
-    // Quitar el offset DC antes de calcular el RMS (mejora la precisión)
     double suma = 0;
     for (int i = 0; i < muestras; i++) {
         double centrado = valores[i] - media;
@@ -121,7 +232,7 @@ static void procesarMicrofono() {
     }
 
     double rms = sqrt(suma / muestras);
-    if (rms < 1.0) rms = 1.0; // Evitar log(0)
+    if (rms < 1.0) rms = 1.0;
 
     double db = 20.0 * log10(rms) + DB_CALIBRACION_OFFSET;
     if (db < 0) db = 0;
@@ -140,8 +251,6 @@ static void procesarRadar() {
 // Sniffer WiFi (estimación de afluencia por dispositivos únicos)
 // ---------------------------------------------------------------------------
 static uint32_t hashMacAddress(const uint8_t* mac) {
-    // Hash FNV-1a, no reversible: nunca se guarda ni se envía la MAC real
-    // (privacidad por diseño, recomendable para cumplir con el RGPD).
     uint32_t h = 2166136261u;
     for (int i = 0; i < 6; i++) {
         h ^= mac[i];
@@ -167,15 +276,13 @@ static void registrarDispositivo(uint32_t hash) {
             return;
         }
     }
-    // Tabla llena (caso extremo de mucha afluencia): se ignora el nuevo dispositivo
 }
 
-// Cabecera mínima de una trama de gestión 802.11
 typedef struct {
     uint16_t frame_ctrl;
     uint16_t duration_id;
     uint8_t addr1[6];
-    uint8_t addr2[6]; // MAC de origen (dispositivo emisor)
+    uint8_t addr2[6];
     uint8_t addr3[6];
     uint16_t seq_ctrl;
 } wifi_mgmt_hdr_t;
@@ -189,7 +296,7 @@ static void IRAM_ATTR callbackPromiscuo(void* buf, wifi_promiscuous_pkt_type_t t
     uint16_t frameControl = payload[0] | (payload[1] << 8);
     uint8_t subtipo = (frameControl >> 4) & 0x0F;
 
-    if (subtipo != 0x04) return; // Solo Probe Request
+    if (subtipo != 0x04) return;
 
     const wifi_mgmt_hdr_t* cabecera = (const wifi_mgmt_hdr_t*)payload;
     uint32_t hash = hashMacAddress(cabecera->addr2);
@@ -221,6 +328,7 @@ static bool enviarObservacionSentilo(const char* sensorId, const String& valor) 
     String url = String("http://") + SENTILO_HOST + ":" + SENTILO_PORT +
                   "/data/" + SENTILO_PROVIDER_ID + "/" + sensorId + "/" + valor;
 
+    http.setTimeout(2500); // Evita bloquear el Nucleo 0 si el puerto 8081 esta filtrado
     http.begin(url);
     http.addHeader("IDENTITY_KEY", SENTILO_API_TOKEN);
 
@@ -250,7 +358,7 @@ static void enviarTelemetriaCompleta() {
         dispositivos = dispositivos_cercanos;
         xSemaphoreGive(dataMutex);
     } else {
-        return; // No se pudo leer el estado compartido; se reintenta en el siguiente ciclo
+        return;
     }
 
     char bufferGPS[32];
@@ -268,7 +376,21 @@ static void enviarTelemetriaCompleta() {
 // Inicialización de periféricos
 // ---------------------------------------------------------------------------
 void initGPS() {
-    SerialGPS.begin(GPS_BAUDRATE, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+    uart_config_t cfg = {
+        .baud_rate = GPS_BAUDRATE,
+        .data_bits = UART_DATA_8_BITS,
+        .parity    = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_APB,
+    };
+    ESP_ERROR_CHECK(uart_driver_install(GPS_UART_NUM, GPS_RX_BUF_SIZE, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(GPS_UART_NUM, &cfg));
+    ESP_ERROR_CHECK(uart_set_pin(GPS_UART_NUM, GPS_TX_PIN, GPS_RX_PIN,
+                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+
+    Serial.printf("[GPS] Iniciado en UART1 (TX=%d RX=%d, %d baud)\n",
+                  GPS_TX_PIN, GPS_RX_PIN, GPS_BAUDRATE);
 }
 
 void initMicrofono() {
@@ -304,17 +426,9 @@ void initSnifferWiFi() {
         tablaMACs[i].enUso = false;
     }
 
+    // Activa escucha pasiva en el mismo canal del movil sin alterar la conexion WiFi
     esp_wifi_set_promiscuous(true);
     esp_wifi_set_promiscuous_rx_cb(&callbackPromiscuo);
-
-    // Se fija el canal al de la red WiFi ya conectada (sin hopping) para no
-    // perder la conexión con el AP, que Persona 1 necesita para el streaming
-    // de audio. Limitación conocida: solo se detectan dispositivos que estén
-    // en ese mismo canal.
-    uint8_t canalActual;
-    wifi_second_chan_t canalSecundario;
-    esp_wifi_get_channel(&canalActual, &canalSecundario);
-    esp_wifi_set_channel(canalActual, WIFI_SECOND_CHAN_NONE);
 }
 
 // ---------------------------------------------------------------------------
@@ -337,6 +451,6 @@ void TaskSensors(void *pvParameters) {
             ultimoEnvioSentilo = millis();
         }
 
-        vTaskDelay(pdMS_TO_TICKS(100));
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
