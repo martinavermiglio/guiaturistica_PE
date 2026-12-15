@@ -3,8 +3,8 @@
 #include "audio_ui.h"
 #include "telemetria.h" 
 
-const char* WIFI_SSID = "martinavm";
-const char* WIFI_PASS = "mvmmvmmvm";
+const char* WIFI_SSID = "67";
+const char* WIFI_PASS = "putaputa";
 
 SemaphoreHandle_t dataMutex = NULL;
 

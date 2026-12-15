@@ -327,6 +327,7 @@ static bool enviarObservacionSentilo(const char* sensorId, const String& valor) 
     String url = String("http://") + SENTILO_HOST + ":" + SENTILO_PORT +
                   "/data/" + SENTILO_PROVIDER_ID + "/" + sensorId + "/" + valor;
 
+    http.setTimeout(2500); // Evita bloquear el Nucleo 0 si el puerto 8081 esta filtrado
     http.begin(url);
     http.addHeader("IDENTITY_KEY", SENTILO_API_TOKEN);
 
@@ -424,13 +425,9 @@ void initSnifferWiFi() {
         tablaMACs[i].enUso = false;
     }
 
+    // Activa escucha pasiva en el mismo canal del movil sin alterar la conexion WiFi
     esp_wifi_set_promiscuous(true);
     esp_wifi_set_promiscuous_rx_cb(&callbackPromiscuo);
-
-    uint8_t canalActual;
-    wifi_second_chan_t canalSecundario;
-    esp_wifi_get_channel(&canalActual, &canalSecundario);
-    esp_wifi_set_channel(canalActual, WIFI_SECOND_CHAN_NONE);
 }
 
 // ---------------------------------------------------------------------------
